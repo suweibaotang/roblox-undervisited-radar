@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank eligible Roblox games likeliest to break out.
+"""Undervisited Radar: rank the eligible games likeliest to break out.
 
-Reads every snapshot in /input/<id>.in and writes the ranked picks to
-/output/<id>.out as {"ranked": [...]}. A local fallback (snapshot path in
-argv[1], answer to stdout) exists only for offline testing; the grader
-uses the /input -> /output file contract from RULES.txt.
+Contract (RULES.txt): for each case the program reads the snapshot from
+/input/<id>.in and writes {"ranked": [...]} to /output/<id>.out.
+An offline fallback (python3 main.py <snapshot.in>) prints the answer.
+
+Model, fitted on the 12 public practice snapshots:
+  * Project each eligible game's next 30 days: its recent daily level
+    grown at its fitted log-slope, the growth damped by a staying-power
+    quality built from favorites share and session length, and capped.
+    Score mostly on log(projected / visits still needed to reach 100k).
+  * Penalize one-day spikes and two-day level jumps on established
+    games, late three-day declines, and old games that are not growing.
+  * Week gate: when the established games (25k+ visits) are shrinking
+    as a group, the week is a no-breakout week and the answer is empty.
 """
 
 import json
@@ -18,25 +27,24 @@ ELIGIBLE_MAX_VISITS = 25000
 BREAKOUT_TARGET = 100000
 MAX_PICKS = 10
 
-# Fitted on the 12 public practice snapshots (see weights.json notes in
-# the build history): projection of the next 30 days from the recent
-# daily level grown at the fitted log-slope, damped by a staying-power
-# quality built from favorites share and session length.
-WEIGHTS = {
-    "q_fav": 0.50,
-    "q_sess": 0.50,
-    "cap_mult": 8.0,
-    "w_proj": 1.00,
-    "w_slope": 0.30,
-    "w_accel": 0.30,
-    "w_fav": 0.30,
-    "w_sess": 0.30,
-    "w_spike": 1.00,
-    "w_share": 1.00,
-    "w_new": 0.30,
-    "w_old": 0.30,
-    "thr": 0.00,
-    "drift_adj": 0.50,
+# Weights fitted on the practice snapshots (local score sum 8.92 / 13,
+# 12 of 13 public examples passed at their bars).
+W = {
+    "q_fav": 0.360355,
+    "q_sess": 0.686452,
+    "cap_mult": 6.14,
+    "w_proj": 0.924348,
+    "w_slope": 0.239,
+    "w_fav": 0.575823,
+    "w_sess": 0.293749,
+    "w_spike": 0.817132,
+    "w_share": 1.0,
+    "w_old": 0.3,
+    "w_decay": 2.0,
+    "thr": 0.07,
+    "drift_adj": -0.202747,
+    "gate_drift": 0.941024,
+    "gate_med": 0.874363,
 }
 
 
@@ -50,11 +58,9 @@ def game_features(game):
     last3 = sum(daily[-3:]) / 3.0
     slope = 0.0
     if len(active_idx) >= 3:
-        xs, ys, ws = [], [], []
-        for i in active_idx:
-            xs.append(float(i))
-            ys.append(math.log(daily[i] + 3.0))
-            ws.append(1.0 + 0.12 * i)
+        xs = [float(i) for i in active_idx]
+        ys = [math.log(daily[i] + 3.0) for i in active_idx]
+        ws = [1.0 + 0.12 * i for i in active_idx]
         sw = sum(ws)
         mx = sum(w * x for w, x in zip(ws, xs)) / sw
         my = sum(w * y for w, y in zip(ws, ys)) / sw
@@ -69,8 +75,11 @@ def game_features(game):
     spike = last / max(1.0, med_active) if med_active > 0 else 1.0
     total14 = sum(daily)
     last_share = last / total14 if total14 > 0 else 0.0
-    prev3 = sum(daily[-6:-3]) / 3.0 if n >= 6 else last3
-    accel = (last3 + 5.0) / (prev3 + 5.0)
+    decay = (
+        1.0
+        if (n >= 3 and daily[-1] < daily[-2] <= daily[-3] and daily[-3] > 0)
+        else 0.0
+    )
     fav_ratio = game["favorites"] / max(1, visits)
 
     return {
@@ -78,16 +87,16 @@ def game_features(game):
         "slope": slope,
         "spike": spike,
         "last_share": last_share,
-        "accel": accel,
         "fav": fav_ratio,
         "sess": float(game["avg_session_min"]),
         "days": int(game["days_since_release"]),
         "visits": visits,
         "n_active": len(active),
+        "decay": decay,
     }
 
 
-def game_score(f, w):
+def game_score(f, w=W):
     """Higher = likelier to reach 100k total visits within 30 days."""
     growth = max(-0.06, min(0.22, f["slope"]))
     quality = w["q_fav"] * min(f["fav"], 0.13) / 0.13 + w["q_sess"] * min(
@@ -95,12 +104,13 @@ def game_score(f, w):
     ) / 30.0
     persist = 0.35 + 0.65 * quality
     level = f["last3"]
+    cap = level * w["cap_mult"]
     future = 0.0
     current = level
-    cap = level * w["cap_mult"]
+    step = 1.0 + growth * persist
     for _ in range(30):
         future += current
-        current *= 1.0 + growth * persist
+        current *= step
         if current > cap:
             current = cap
     need = max(1.0, BREAKOUT_TARGET - f["visits"])
@@ -108,43 +118,58 @@ def game_score(f, w):
 
     score = w["w_proj"] * math.log(max(1e-3, proj_ratio))
     score += w["w_slope"] * f["slope"] * 10.0
-    score += w["w_accel"] * math.log(max(0.2, f["accel"]))
     score += w["w_fav"] * (f["fav"] - 0.05) * 10.0
     score += w["w_sess"] * (min(f["sess"], 35.0) - 13.0) / 10.0
-    # One-day spike on an established, otherwise flat game fades fast.
-    if f["spike"] > 3.0 and f["days"] > 10:
-        score -= w["w_spike"] * math.log(f["spike"] / 3.0 + 1.0)
-    if f["last_share"] > 0.45 and f["days"] > 10 and f["n_active"] >= 10:
-        score -= w["w_share"] * (f["last_share"] - 0.45) * 4.0
-    # Brand-new launch already pulling real traffic can explode.
-    if f["days"] <= 5 and f["last3"] >= 250:
-        score += w["w_new"]
+    if f["days"] > 10:
+        # A one-day spike on an established, otherwise flat game fades.
+        if f["spike"] > 3.0:
+            score -= w["w_spike"] * math.log(f["spike"] / 3.0 + 1.0)
+        if f["last_share"] > 0.45 and f["n_active"] >= 10:
+            score -= w["w_share"] * (f["last_share"] - 0.45) * 4.0
+        # Three straight down days at the end: momentum is gone.
+        score -= w["w_decay"] * f["decay"]
     # Old and not growing: dead.
     if f["days"] > 120 and f["slope"] < 0.02:
         score -= w["w_old"]
     return score
 
 
-def rank_snapshot(snapshot, w=WEIGHTS):
+def established_drift(games):
+    """How the 25k+ games' daily visits moved over the snapshot window.
+
+    Returns (total last-3 / first-3 ratio, median per-game ratio). In a
+    week where nothing breaks out the established games shrink as a
+    group; in every breakout week of the practice set they do not.
+    """
+    est = [g for g in games if g["visits"] >= ELIGIBLE_MAX_VISITS]
+    if not est:
+        return 1.0, 1.0
+    first = sum(sum(g["daily_visits"][:3]) for g in est)
+    last = sum(sum(g["daily_visits"][-3:]) for g in est)
+    drift = (last + 1.0) / (first + 1.0)
+    ratios = []
+    for g in est:
+        head = sum(g["daily_visits"][:3])
+        if head > 50:
+            ratios.append(sum(g["daily_visits"][-3:]) / head)
+    ratios.sort()
+    median = ratios[len(ratios) // 2] if ratios else 1.0
+    return drift, median
+
+
+def rank_snapshot(snapshot, w=W):
     games = snapshot.get("games", [])
     if not games:
         return []
-    width = max(len(g["daily_visits"]) for g in games)
-    totals = [0.0] * width
-    for g in games:
-        for i, v in enumerate(g["daily_visits"]):
-            totals[i] += v
-    if width >= 6:
-        drift = (sum(totals[-3:]) + 1.0) / (sum(totals[:3]) + 1.0)
-    else:
-        drift = 1.0
+    drift, median = established_drift(games)
+    if drift < w["gate_drift"] and median < w["gate_med"]:
+        return []
     threshold = w["thr"] - w["drift_adj"] * (drift - 1.0)
-
     scored = []
     for g in games:
         if g["visits"] >= ELIGIBLE_MAX_VISITS:
             continue
-        scored.append((game_score(game_features(g), w), g["id"]))
+        scored.append((game_score(game_features(g)), g["id"]))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [gid for s, gid in scored if s >= threshold][:MAX_PICKS]
 
